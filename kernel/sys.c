@@ -1286,13 +1286,14 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 
 	down_read(&uts_sem);
 	memcpy(&tmp, utsname(), sizeof(tmp));
-	if (unlikely(ktime_get_boottime_seconds() < 90 && !strcmp(current->comm, "system_server")))
-		strcpy(tmp.release, "4.19.157");
 	up_read(&uts_sem);
 
 	/* QPR2 selects the plain BPF objects through 6.6.117. */
 	if (use_android_bpf_release())
 		strscpy_pad(tmp.release, ANDROID_BPF_RELEASE, sizeof(tmp.release));
+	else if (__kuid_val(current_uid()) >= 1000 ||
+		 !strcmp(current->comm, "main"))
+		strscpy_pad(tmp.release, "5.10.404R", sizeof(tmp.release));
 	bpf_boot_uname(tmp.release);
 
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
