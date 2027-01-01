@@ -9,6 +9,7 @@
  */
 
 #include <linux/vmalloc.h>
+#include <linux/set_memory.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/highmem.h>
@@ -2190,6 +2191,7 @@ struct vm_struct *remove_vm_area(const void *addr)
 static void __vunmap(const void *addr, int deallocate_pages)
 {
 	struct vm_struct *area;
+	bool flush_reset;
 
 	if (!addr)
 		return;
@@ -2208,7 +2210,20 @@ static void __vunmap(const void *addr, int deallocate_pages)
 	debug_check_no_locks_freed(area->addr, get_vm_area_size(area));
 	debug_check_no_obj_freed(area->addr, get_vm_area_size(area));
 
+	/*
+	 * Restore the permissions before the pages are freed, set_memory_*()
+	 * may have changed the linear alias too.
+	 */
+	flush_reset = area->flags & VM_FLUSH_RESET_PERMS;
+	if (flush_reset) {
+		set_memory_nx((unsigned long)area->addr, area->nr_pages);
+		set_memory_rw((unsigned long)area->addr, area->nr_pages);
+	}
+
 	remove_vm_area(addr);
+	if (flush_reset)
+		vm_unmap_aliases();
+
 	if (deallocate_pages) {
 		int i;
 

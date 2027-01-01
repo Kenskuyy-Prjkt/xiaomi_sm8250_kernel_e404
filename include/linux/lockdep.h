@@ -729,4 +729,13 @@ lockdep_rcu_suspicious(const char *file, const int line, const char *s)
 }
 #endif
 
+/* Only static lock class keys are supported here */
+static inline void lockdep_register_key(struct lock_class_key *key)
+{
+}
+
+static inline void lockdep_unregister_key(struct lock_class_key *key)
+{
+}
+
 #endif /* __LINUX_LOCKDEP_H */

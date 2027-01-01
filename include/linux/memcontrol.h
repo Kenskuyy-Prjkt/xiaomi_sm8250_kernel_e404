@@ -1335,4 +1335,21 @@ static inline void memcg_set_shrinker_bit(struct mem_cgroup *memcg,
 					  int nid, int shrinker_id) { }
 #endif /* CONFIG_MEMCG_KMEM */
 
+/* BPF memory is not charged to memory cgroups in this tree */
+struct obj_cgroup;
+
+static inline bool memcg_bpf_enabled(void)
+{
+	return false;
+}
+
+static inline struct obj_cgroup *get_obj_cgroup_from_current(void)
+{
+	return NULL;
+}
+
+static inline void obj_cgroup_put(struct obj_cgroup *objcg)
+{
+}
+
 #endif /* _LINUX_MEMCONTROL_H */

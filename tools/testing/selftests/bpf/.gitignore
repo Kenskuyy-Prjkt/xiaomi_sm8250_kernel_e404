@@ -8,11 +8,15 @@ fixdep
 test_align
 test_dev_cgroup
 test_progs
+test_global_funcs
 test_tcpbpf_user
 test_verifier_log
 feature
 test_libbpf_open
 test_sock
+test_sockopt
+test_sockopt_sk
+test_cgroup_attach
 test_sock_addr
 urandom_read
 test_btf

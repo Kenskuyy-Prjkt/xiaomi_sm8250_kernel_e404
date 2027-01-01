@@ -639,7 +639,8 @@ int intel_pmu_drain_bts_buffer(void)
 	 * the sample.
 	 */
 	rcu_read_lock();
-	perf_prepare_sample(&header, &data, event, &regs);
+	perf_prepare_sample(&data, event, &regs);
+	perf_prepare_header(&header, &data, event, &regs);
 
 	if (perf_output_begin(&handle, event, header.size *
 			      (top - base - skip)))
@@ -1179,8 +1180,10 @@ static void setup_pebs_sample_data(struct perf_event *event,
 	/*
 	 * Use latency for weight (only avail with PEBS-LL)
 	 */
-	if (fll && (sample_type & PERF_SAMPLE_WEIGHT))
+	if (fll && (sample_type & PERF_SAMPLE_WEIGHT)) {
 		data->weight = pebs->lat;
+		data->sample_flags |= PERF_SAMPLE_WEIGHT;
+	}
 
 	/*
 	 * data.data_src encodes the data source
@@ -1194,6 +1197,7 @@ static void setup_pebs_sample_data(struct perf_event *event,
 		else if (fst)
 			val = precise_store_data(pebs->dse);
 		data->data_src.val = val;
+		data->sample_flags |= PERF_SAMPLE_DATA_SRC;
 	}
 
 	/*
@@ -1202,8 +1206,7 @@ static void setup_pebs_sample_data(struct perf_event *event,
 	 * previous PMI context or an (I)RET happend between the record and
 	 * PMI.
 	 */
-	if (sample_type & PERF_SAMPLE_CALLCHAIN)
-		data->callchain = perf_callchain(event, iregs);
+	perf_sample_save_callchain(data, event, iregs);
 
 	/*
 	 * We use the interrupt regs as a base because the PEBS record does not
@@ -1275,16 +1278,22 @@ static void setup_pebs_sample_data(struct perf_event *event,
 
 
 	if ((sample_type & (PERF_SAMPLE_ADDR | PERF_SAMPLE_PHYS_ADDR)) &&
-	    x86_pmu.intel_cap.pebs_format >= 1)
+	    x86_pmu.intel_cap.pebs_format >= 1) {
 		data->addr = pebs->dla;
+		data->sample_flags |= PERF_SAMPLE_ADDR;
+	}
 
 	if (x86_pmu.intel_cap.pebs_format >= 2) {
 		/* Only set the TSX weight when no memory weight. */
-		if ((sample_type & PERF_SAMPLE_WEIGHT) && !fll)
+		if ((sample_type & PERF_SAMPLE_WEIGHT) && !fll) {
 			data->weight = intel_hsw_weight(pebs);
+			data->sample_flags |= PERF_SAMPLE_WEIGHT;
+		}
 
-		if (sample_type & PERF_SAMPLE_TRANSACTION)
+		if (sample_type & PERF_SAMPLE_TRANSACTION) {
 			data->txn = intel_hsw_transaction(pebs);
+			data->sample_flags |= PERF_SAMPLE_TRANSACTION;
+		}
 	}
 
 	/*
@@ -1298,7 +1307,7 @@ static void setup_pebs_sample_data(struct perf_event *event,
 		data->time = native_sched_clock_from_tsc(pebs->tsc);
 
 	if (has_branch_stack(event))
-		data->br_stack = &cpuc->lbr_stack;
+		perf_sample_save_brstack(data, event, &cpuc->lbr_stack);
 }
 
 static inline void *

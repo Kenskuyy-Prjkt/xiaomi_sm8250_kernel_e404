@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-$(CONFIG_IOMMU_API) += iommu.o
 obj-$(CONFIG_IOMMU_API) += iommu-sysfs.o
+obj-$(CONFIG_TRACEPOINTS) += iommu-traces.o
 obj-$(CONFIG_IOMMU_DEBUGFS) += iommu-debugfs.o
 obj-$(CONFIG_IOMMU_DMA) += dma-iommu.o
 obj-$(CONFIG_QCOM_LAZY_MAPPING) += msm_dma_iommu_mapping.o
@@ -35,4 +36,4 @@ obj-$(CONFIG_S390_IOMMU) += s390-iommu.o
 obj-$(CONFIG_QTI_IOMMU_SUPPORT) += iommu-logger.o
 obj-$(CONFIG_QCOM_IOMMU) += qcom_iommu.o
 
-obj-$(CONFIG_DEBUG_KERNEL) += arm-smmu-debug.o iommu-debug.o iommu-traces.o
+obj-$(CONFIG_DEBUG_KERNEL) += arm-smmu-debug.o iommu-debug.o

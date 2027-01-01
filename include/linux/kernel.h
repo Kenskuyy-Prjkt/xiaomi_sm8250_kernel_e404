@@ -238,6 +238,11 @@ extern int _cond_resched(void);
 # define sched_annotate_sleep() do { } while (0)
 #endif
 
+#ifndef cant_sleep
+#define cant_sleep()		do { } while (0)
+#endif
+#define cant_migrate()		do { } while (0)
+
 #define might_sleep_if(cond) do { if (cond) might_sleep(); } while (0)
 
 /**

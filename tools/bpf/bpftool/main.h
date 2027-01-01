@@ -84,6 +84,8 @@ enum bpf_obj_type {
 	BPF_OBJ_MAP,
 };
 
+extern const char * const attach_type_name[__MAX_BPF_ATTACH_TYPE];
+
 extern const char *bin_name;
 
 extern json_writer_t *json_wtr;

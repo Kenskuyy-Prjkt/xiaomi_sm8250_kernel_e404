@@ -152,7 +152,7 @@ static inline struct smap_psock *smap_psock_sk(const struct sock *sk)
 	return rcu_dereference_sk_user_data(sk);
 }
 
-static bool bpf_tcp_stream_read(const struct sock *sk)
+static bool bpf_tcp_sock_is_readable(struct sock *sk)
 {
 	struct smap_psock *psock;
 	bool empty = true;
@@ -189,7 +189,7 @@ static void build_protos(struct proto prot[SOCKMAP_NUM_CONFIGS],
 	prot[SOCKMAP_BASE].unhash		= bpf_tcp_unhash;
 	prot[SOCKMAP_BASE].close		= bpf_tcp_close;
 	prot[SOCKMAP_BASE].recvmsg		= bpf_tcp_recvmsg;
-	prot[SOCKMAP_BASE].stream_memory_read	= bpf_tcp_stream_read;
+	prot[SOCKMAP_BASE].sock_is_readable	= bpf_tcp_sock_is_readable;
 
 	prot[SOCKMAP_TX]			= prot[SOCKMAP_BASE];
 	prot[SOCKMAP_TX].sendmsg		= bpf_tcp_sendmsg;
@@ -201,7 +201,8 @@ static void update_sk_prot(struct sock *sk, struct smap_psock *psock)
 	int family = sk->sk_family == AF_INET6 ? SOCKMAP_IPV6 : SOCKMAP_IPV4;
 	int conf = psock->bpf_tx_msg ? SOCKMAP_TX : SOCKMAP_BASE;
 
-	sk->sk_prot = &bpf_tcp_prots[family][conf];
+	/* Pairs with lockless read in sk_clone_lock() */
+	WRITE_ONCE(sk->sk_prot, &bpf_tcp_prots[family][conf]);
 }
 
 static int bpf_tcp_init(struct sock *sk)
@@ -258,7 +259,7 @@ static void bpf_tcp_release(struct sock *sk)
 	}
 
 	if (psock->sk_proto) {
-		sk->sk_prot = psock->sk_proto;
+		WRITE_ONCE(sk->sk_prot, psock->sk_proto);
 		psock->sk_proto = NULL;
 	}
 out:
@@ -740,7 +741,7 @@ static int bpf_tcp_ingress(struct sock *sk, int apply_bytes,
 
 	if (!err) {
 		list_add_tail(&r->list, &psock->ingress);
-		sk->sk_data_ready(sk);
+		READ_ONCE(sk->sk_data_ready)(sk);
 	} else {
 		free_start_sg(sk, r, true);
 		kfree(r);
@@ -916,7 +917,7 @@ static int bpf_wait_data(struct sock *sk,
 	sk_set_bit(SOCKWQ_ASYNC_WAITDATA, sk);
 	rc = sk_wait_event(sk, &timeo,
 			   !list_empty(&psk->ingress) ||
-			   !skb_queue_empty(&sk->sk_receive_queue),
+			   !skb_queue_empty_lockless(&sk->sk_receive_queue),
 			   &wait);
 	sk_clear_bit(SOCKWQ_ASYNC_WAITDATA, sk);
 	remove_wait_queue(sk_sleep(sk), &wait);
@@ -1008,6 +1009,10 @@ bytes_ready:
 
 		timeo = sock_rcvtimeo(sk, nonblock);
 		data = bpf_wait_data(sk, psock, flags, timeo, &err);
+		if (data < 0) {
+			copied = data;
+			goto unlock;
+		}
 
 		if (data) {
 			if (!skb_queue_empty(&sk->sk_receive_queue)) {
@@ -1023,6 +1028,7 @@ bytes_ready:
 			copied = err;
 	}
 
+unlock:
 	release_sock(sk);
 	smap_release_sock(psock, sk);
 	return copied;
@@ -1034,13 +1040,17 @@ out:
 
 static int bpf_tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 {
-	int flags = msg->msg_flags | MSG_NO_SHARED_FRAGS;
 	struct sk_msg_buff md = {0};
 	unsigned int sg_copy = 0;
 	struct smap_psock *psock;
 	int copied = 0, err = 0;
 	struct scatterlist *sg;
 	long timeo;
+	int flags;
+
+	/* Don't let internal do_tcp_sendpages() flags through */
+	flags = (msg->msg_flags & ~MSG_SENDPAGE_DECRYPTED);
+	flags |= MSG_NO_SHARED_FRAGS;
 
 	/* Its possible a sock event or user removed the psock _but_ the ops
 	 * have not been reprogrammed yet so we get here. In this case fallback
@@ -1302,7 +1312,7 @@ static int smap_do_ingress(struct smap_psock *psock, struct sk_buff *skb)
 	r->sg_end = num_sg == MAX_SKB_FRAGS ? 0 : num_sg;
 	r->skb = skb;
 	list_add_tail(&r->list, &psock->ingress);
-	sk->sk_data_ready(sk);
+	READ_ONCE(sk->sk_data_ready)(sk);
 	return copied;
 }
 
@@ -1354,7 +1364,7 @@ static void smap_report_sk_error(struct smap_psock *psock, int err)
 	struct sock *sk = psock->sock;
 
 	sk->sk_err = err;
-	sk->sk_error_report(sk);
+	sk_error_report(sk);
 }
 
 static void smap_read_sock_strparser(struct strparser *strp,
@@ -1462,8 +1472,8 @@ static void smap_stop_sock(struct smap_psock *psock, struct sock *sk)
 {
 	if (!psock->strp_enabled)
 		return;
-	sk->sk_data_ready = psock->save_data_ready;
-	sk->sk_write_space = psock->save_write_space;
+	WRITE_ONCE(sk->sk_data_ready, psock->save_data_ready);
+	WRITE_ONCE(sk->sk_write_space, psock->save_write_space);
 	psock->save_data_ready = NULL;
 	psock->save_write_space = NULL;
 	strp_stop(&psock->strp);
@@ -1572,15 +1582,15 @@ static void smap_start_sock(struct smap_psock *psock, struct sock *sk)
 		return;
 	psock->save_data_ready = sk->sk_data_ready;
 	psock->save_write_space = sk->sk_write_space;
-	sk->sk_data_ready = smap_data_ready;
-	sk->sk_write_space = smap_write_space;
+	WRITE_ONCE(sk->sk_data_ready, smap_data_ready);
+	WRITE_ONCE(sk->sk_write_space, smap_write_space);
 	psock->strp_enabled = true;
 }
 
 static void sock_map_remove_complete(struct bpf_stab *stab)
 {
 	bpf_map_area_free(stab->sock_map);
-	kfree(stab);
+	bpf_map_area_free(stab);
 }
 
 static void smap_gc_work(struct work_struct *w)
@@ -1672,7 +1682,7 @@ static struct bpf_map *sock_map_alloc(union bpf_attr *attr)
 	if (err && err != -EEXIST)
 		return ERR_PTR(err);
 
-	stab = kzalloc(sizeof(*stab), GFP_USER);
+	stab = bpf_map_area_alloc(sizeof(*stab), NUMA_NO_NODE);
 	if (!stab)
 		return ERR_PTR(-ENOMEM);
 
@@ -1681,14 +1691,7 @@ static struct bpf_map *sock_map_alloc(union bpf_attr *attr)
 
 	/* make sure page count doesn't overflow */
 	cost = (u64) stab->map.max_entries * sizeof(struct sock *);
-	err = -EINVAL;
-	if (cost >= U32_MAX - PAGE_SIZE)
-		goto free_stab;
-
-	stab->map.pages = round_up(cost, PAGE_SIZE) >> PAGE_SHIFT;
-
-	/* if map size is larger than memlock limit, reject it early */
-	err = bpf_map_precharge_memlock(stab->map.pages);
+	err = bpf_map_charge_init(&stab->map.memory, cost);
 	if (err)
 		goto free_stab;
 
@@ -1697,11 +1700,13 @@ static struct bpf_map *sock_map_alloc(union bpf_attr *attr)
 					    sizeof(struct sock *),
 					    stab->map.numa_node);
 	if (!stab->sock_map)
-		goto free_stab;
+		goto free_charge;
 
 	return &stab->map;
+free_charge:
+	bpf_map_charge_finish(&stab->map.memory);
 free_stab:
-	kfree(stab);
+	bpf_map_area_free(stab);
 	return ERR_PTR(err);
 }
 
@@ -1775,6 +1780,8 @@ static void sock_map_free(struct bpf_map *map)
 	raw_spin_unlock_bh(&stab->lock);
 	rcu_read_unlock();
 
+	/* A concurrent close may have popped its entry before unlink. */
+	synchronize_rcu();
 	sock_map_remove_complete(stab);
 }
 
@@ -2086,6 +2093,9 @@ int sockmap_get_from_fd(const union bpf_attr *attr, int type,
 	struct fd f;
 	int err;
 
+	if (attr->attach_flags || attr->replace_bpf_fd)
+		return -EINVAL;
+
 	f = fdget(ufd);
 	map = __bpf_map_get(f);
 	if (IS_ERR(map))
@@ -2098,7 +2108,7 @@ int sockmap_get_from_fd(const union bpf_attr *attr, int type,
 
 static void *sock_map_lookup(struct bpf_map *map, void *key)
 {
-	return NULL;
+	return ERR_PTR(-EOPNOTSUPP);
 }
 
 static int sock_map_update_elem(struct bpf_map *map,
@@ -2193,7 +2203,7 @@ static struct bpf_map *sock_hash_alloc(union bpf_attr *attr)
 	if (err && err != -EEXIST)
 		return ERR_PTR(err);
 
-	htab = kzalloc(sizeof(*htab), GFP_USER);
+	htab = bpf_map_area_alloc(sizeof(*htab), NUMA_NO_NODE);
 	if (!htab)
 		return ERR_PTR(-ENOMEM);
 
@@ -2210,11 +2220,7 @@ static struct bpf_map *sock_hash_alloc(union bpf_attr *attr)
 	cost = (u64) htab->n_buckets * sizeof(struct bucket) +
 	       (u64) htab->elem_size * htab->map.max_entries;
 
-	if (cost >= U32_MAX - PAGE_SIZE)
-		goto free_htab;
-
-	htab->map.pages = round_up(cost, PAGE_SIZE) >> PAGE_SHIFT;
-	err = bpf_map_precharge_memlock(htab->map.pages);
+	err = bpf_map_charge_init(&htab->map.memory, cost);
 	if (err)
 		goto free_htab;
 
@@ -2223,7 +2229,7 @@ static struct bpf_map *sock_hash_alloc(union bpf_attr *attr)
 				htab->n_buckets * sizeof(struct bucket),
 				htab->map.numa_node);
 	if (!htab->buckets)
-		goto free_htab;
+		goto free_charge;
 
 	for (i = 0; i < htab->n_buckets; i++) {
 		INIT_HLIST_HEAD(&htab->buckets[i].head);
@@ -2231,8 +2237,10 @@ static struct bpf_map *sock_hash_alloc(union bpf_attr *attr)
 	}
 
 	return &htab->map;
+free_charge:
+	bpf_map_charge_finish(&htab->map.memory);
 free_htab:
-	kfree(htab);
+	bpf_map_area_free(htab);
 	return ERR_PTR(err);
 }
 
@@ -2242,7 +2250,7 @@ static void __bpf_htab_free(struct rcu_head *rcu)
 
 	htab = container_of(rcu, struct bpf_htab, rcu);
 	bpf_map_area_free(htab->buckets);
-	kfree(htab);
+	bpf_map_area_free(htab);
 }
 
 static void sock_hash_free(struct bpf_map *map)
@@ -2304,8 +2312,9 @@ static struct htab_elem *alloc_sock_hash_elem(struct bpf_htab *htab,
 			return ERR_PTR(-E2BIG);
 		}
 	}
-	l_new = kmalloc_node(htab->elem_size, GFP_ATOMIC | __GFP_NOWARN,
-			     htab->map.numa_node);
+	l_new = bpf_map_kmalloc_node(&htab->map, htab->elem_size,
+				     GFP_ATOMIC | __GFP_NOWARN,
+				     htab->map.numa_node);
 	if (!l_new) {
 		atomic_dec(&htab->count);
 		return ERR_PTR(-ENOMEM);

@@ -142,4 +142,10 @@ struct perf_event_security_struct {
 	u32 sid;  /* SID of perf_event obj creator */
 };
 
+#ifdef CONFIG_LSM
+/* SELinux does not use the shared security blobs in this tree */
+#define selinux_inode(inode)	((inode)->i_security)
+#define selinux_cred(cred)	((cred)->security)
+#endif
+
 #endif /* _SELINUX_OBJSEC_H_ */

@@ -23,10 +23,13 @@
 #ifndef __BPF_LIBBPF_H
 #define __BPF_LIBBPF_H
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <sys/types.h>  // for size_t
+#include "libbpf_legacy.h"
+#include "libbpf_common.h"
 #include <linux/bpf.h>
 
 enum libbpf_errno {
@@ -51,17 +54,16 @@ enum libbpf_errno {
 
 int libbpf_strerror(int err, char *buf, size_t size);
 
-/*
- * __printf is defined in include/linux/compiler-gcc.h. However,
- * it would be better if libbpf.h didn't depend on Linux header files.
- * So instead of __printf, here we use gcc attribute directly.
- */
-typedef int (*libbpf_print_fn_t)(const char *, ...)
-	__attribute__((format(printf, 1, 2)));
+enum libbpf_print_level {
+	LIBBPF_WARN,
+	LIBBPF_INFO,
+	LIBBPF_DEBUG,
+};
 
-void libbpf_set_print(libbpf_print_fn_t warn,
-		      libbpf_print_fn_t info,
-		      libbpf_print_fn_t debug);
+typedef int (*libbpf_print_fn_t)(enum libbpf_print_level level,
+				 const char *, va_list ap);
+
+void libbpf_set_print(libbpf_print_fn_t fn);
 
 /* Hide internal to user */
 struct bpf_object;
@@ -76,18 +78,35 @@ struct bpf_object *bpf_object__open_xattr(struct bpf_object_open_attr *attr);
 struct bpf_object *bpf_object__open_buffer(void *obj_buf,
 					   size_t obj_buf_sz,
 					   const char *name);
+int bpf_object__section_size(const struct bpf_object *obj, const char *name,
+			     __u32 *size);
+int bpf_object__variable_offset(const struct bpf_object *obj, const char *name,
+				__u32 *off);
+int bpf_object__pin_maps(struct bpf_object *obj, const char *path);
+int bpf_object__unpin_maps(struct bpf_object *obj, const char *path);
+int bpf_object__pin_programs(struct bpf_object *obj, const char *path);
+int bpf_object__unpin_programs(struct bpf_object *obj, const char *path);
 int bpf_object__pin(struct bpf_object *object, const char *path);
+int bpf_object__unpin(struct bpf_object *object, const char *path);
 void bpf_object__close(struct bpf_object *object);
 
 /* Load/unload object into/from kernel */
 int bpf_object__load(struct bpf_object *obj);
 int bpf_object__unload(struct bpf_object *obj);
-const char *bpf_object__name(struct bpf_object *obj);
+const char *bpf_object__name(const struct bpf_object *obj);
 unsigned int bpf_object__kversion(struct bpf_object *obj);
+
+struct btf;
+struct btf *bpf_object__btf(struct bpf_object *obj);
 int bpf_object__btf_fd(const struct bpf_object *obj);
 
 struct bpf_program *
-bpf_object__find_program_by_title(struct bpf_object *obj, const char *title);
+bpf_object__find_program_by_title(const struct bpf_object *obj,
+				  const char *title);
+
+struct bpf_program *
+bpf_object__find_program_by_name(const struct bpf_object *obj,
+				 const char *name);
 
 struct bpf_object *bpf_object__next(struct bpf_object *prev);
 #define bpf_object__for_each_safe(pos, tmp)			\
@@ -103,11 +122,13 @@ void *bpf_object__priv(struct bpf_object *prog);
 
 int libbpf_prog_type_by_name(const char *name, enum bpf_prog_type *prog_type,
 			     enum bpf_attach_type *expected_attach_type);
+int libbpf_attach_type_by_name(const char *name,
+			       enum bpf_attach_type *attach_type);
 
 /* Accessors of bpf_program */
 struct bpf_program;
 struct bpf_program *bpf_program__next(struct bpf_program *prog,
-				      struct bpf_object *obj);
+				      const struct bpf_object *obj);
 
 #define bpf_object__for_each_program(pos, obj)		\
 	for ((pos) = bpf_program__next(NULL, (obj));	\
@@ -117,18 +138,34 @@ struct bpf_program *bpf_program__next(struct bpf_program *prog,
 typedef void (*bpf_program_clear_priv_t)(struct bpf_program *,
 					 void *);
 
+struct bpf_program *bpf_program__prev(struct bpf_program *prog,
+				      const struct bpf_object *obj);
+
 int bpf_program__set_priv(struct bpf_program *prog, void *priv,
 			  bpf_program_clear_priv_t clear_priv);
 
 void *bpf_program__priv(struct bpf_program *prog);
 void bpf_program__set_ifindex(struct bpf_program *prog, __u32 ifindex);
 
+const char *bpf_program__name(const struct bpf_program *prog);
 const char *bpf_program__title(struct bpf_program *prog, bool needs_copy);
 
 int bpf_program__fd(struct bpf_program *prog);
 int bpf_program__pin_instance(struct bpf_program *prog, const char *path,
 			      int instance);
+int bpf_program__unpin_instance(struct bpf_program *prog,
+				const char *path,
+				int instance);
+int bpf_program__unpin(struct bpf_program *prog, const char *path);
 int bpf_program__pin(struct bpf_program *prog, const char *path);
+
+struct bpf_link;
+
+void bpf_link__disconnect(struct bpf_link *link);
+int bpf_link__destroy(struct bpf_link *link);
+
+struct bpf_link *
+bpf_program__attach_perf_event(struct bpf_program *prog, int pfd);
 
 struct bpf_insn;
 
@@ -205,6 +242,12 @@ int bpf_program__set_sched_cls(struct bpf_program *prog);
 int bpf_program__set_sched_act(struct bpf_program *prog);
 int bpf_program__set_xdp(struct bpf_program *prog);
 int bpf_program__set_perf_event(struct bpf_program *prog);
+
+enum bpf_prog_type bpf_program__get_type(struct bpf_program *prog);
+
+enum bpf_attach_type
+bpf_program__get_expected_attach_type(struct bpf_program *prog);
+
 void bpf_program__set_type(struct bpf_program *prog, enum bpf_prog_type type);
 void bpf_program__set_expected_attach_type(struct bpf_program *prog,
 					   enum bpf_attach_type type);
@@ -255,10 +298,16 @@ bpf_map__next(struct bpf_map *map, struct bpf_object *obj);
 	     (pos) = bpf_map__next((pos), (obj)))
 
 int bpf_map__fd(struct bpf_map *map);
+struct bpf_map *
+bpf_map__prev(struct bpf_map *map, struct bpf_object *obj);
+
 const struct bpf_map_def *bpf_map__def(struct bpf_map *map);
 const char *bpf_map__name(struct bpf_map *map);
 __u32 bpf_map__btf_key_type_id(const struct bpf_map *map);
 __u32 bpf_map__btf_value_type_id(const struct bpf_map *map);
+/* get/set map map_extra flags */
+__u64 bpf_map__map_extra(const struct bpf_map *map);
+int bpf_map__set_map_extra(struct bpf_map *map, __u64 map_extra);
 
 typedef void (*bpf_map_clear_priv_t)(struct bpf_map *, void *);
 int bpf_map__set_priv(struct bpf_map *map, void *priv,
@@ -266,8 +315,12 @@ int bpf_map__set_priv(struct bpf_map *map, void *priv,
 void *bpf_map__priv(struct bpf_map *map);
 int bpf_map__reuse_fd(struct bpf_map *map, int fd);
 bool bpf_map__is_offload_neutral(struct bpf_map *map);
+bool bpf_map__is_internal(struct bpf_map *map);
 void bpf_map__set_ifindex(struct bpf_map *map, __u32 ifindex);
+int bpf_map__unpin(struct bpf_map *map, const char *path);
 int bpf_map__pin(struct bpf_map *map, const char *path);
+
+int bpf_map__set_inner_map_fd(struct bpf_map *map, int fd);
 
 long libbpf_get_error(const void *ptr);
 
@@ -276,6 +329,8 @@ struct bpf_prog_load_attr {
 	enum bpf_prog_type prog_type;
 	enum bpf_attach_type expected_attach_type;
 	int ifindex;
+	int log_level;
+	int prog_flags;
 };
 
 int bpf_prog_load_xattr(const struct bpf_prog_load_attr *attr,
@@ -297,4 +352,34 @@ int bpf_perf_event_read_simple(void *mem, unsigned long size,
 			       unsigned long page_size,
 			       void **buf, size_t *buf_len,
 			       bpf_perf_event_print_t fn, void *priv);
+
+/*
+ * Probe for supported system features
+ *
+ * Note that running many of these probes in a short amount of time can cause
+ * the kernel to reach the maximal size of lockable memory allowed for the
+ * user, causing subsequent probes to fail. In this case, the caller may want
+ * to adjust that limit with setrlimit().
+ */
+bool bpf_probe_prog_type(enum bpf_prog_type prog_type, __u32 ifindex);
+bool bpf_probe_map_type(enum bpf_map_type map_type, __u32 ifindex);
+bool bpf_probe_helper(enum bpf_func_id id,
+		      enum bpf_prog_type prog_type, __u32 ifindex);
+
+/*
+ * A helper function to get the number of possible CPUs before looking up
+ * per-CPU maps. Negative errno is returned on failure.
+ *
+ * Example usage:
+ *
+ *     int ncpus = libbpf_num_possible_cpus();
+ *     if (ncpus < 0) {
+ *          // error handling
+ *     }
+ *     long values[ncpus];
+ *     bpf_map_lookup_elem(per_cpu_map_fd, key, values);
+ *
+ */
+int libbpf_num_possible_cpus(void);
+
 #endif
