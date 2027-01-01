@@ -1841,7 +1841,7 @@ struct fuse_err_ret {
 int __init fuse_bpf_init(void);
 void __exit fuse_bpf_cleanup(void);
 
-ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *args);
+ssize_t fuse_bpf_user_filter(struct inode *inode, struct fuse_bpf_args *fa);
 
 static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 {
@@ -1871,10 +1871,8 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 	struct fuse_err_ret fer = {0};					\
 	int ext_flags;							\
 	struct fuse_inode *fuse_inode = get_fuse_inode(inode);		\
-	struct fuse_mount *fm = get_fuse_mount(inode);			\
 	io feo = {0};							\
 	struct fuse_bpf_args fa = {0}, fa_backup = {0};			\
-	bool locked;							\
 	ssize_t res;							\
 	void *err;							\
 	int i;								\
@@ -1911,18 +1909,21 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 				ERR_PTR(ext_flags),			\
 				true,					\
 			};						\
+			/* finalize() expects the original layout */	\
+			fa = fa_backup;					\
+			fa.error_in = ext_flags;			\
 			break;						\
 		}							\
 									\
 		if (ext_flags & FUSE_BPF_USER_FILTER) {			\
-			locked = fuse_lock_inode(inode);		\
-			res = fuse_bpf_simple_request(fm, &fa);		\
-			fuse_unlock_inode(inode, locked);		\
+			res = fuse_bpf_user_filter(inode, &fa);		\
 			if (res < 0) {					\
 				fer = (struct fuse_err_ret) {		\
 					ERR_PTR(res),			\
 					true,				\
 				};					\
+				fa = fa_backup;				\
+				fa.error_in = res;			\
 				break;					\
 			}						\
 		}							\
@@ -1973,9 +1974,7 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 		fa.out_args[0].size = fa_backup.out_args[0].size;	\
 		fa.out_args[1].size = fa_backup.out_args[1].size;	\
 		fa.out_numargs = fa_backup.out_numargs;			\
-		locked = fuse_lock_inode(inode);			\
-		res = fuse_bpf_simple_request(fm, &fa);			\
-		fuse_unlock_inode(inode, locked);			\
+		res = fuse_bpf_user_filter(inode, &fa);			\
 		if (res < 0) {						\
 			fer.result = ERR_PTR(res);			\
 			break;						\

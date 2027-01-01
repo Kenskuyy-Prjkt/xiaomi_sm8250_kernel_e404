@@ -46,60 +46,6 @@ static void fuse_file_accessed(struct file *dst_file, struct file *src_file)
 	touch_atime(&dst_file->f_path);
 }
 
-struct bpf_prog *fuse_get_bpf_prog(struct file *file)
-{
-	struct bpf_prog *bpf_prog = ERR_PTR(-EINVAL);
-
-       if (!file || IS_ERR(file))
-               return bpf_prog;
-	/**
-	 * Two ways of getting a bpf prog from another task's fd, since
-	 * bpf_prog_get_type_dev only works with an fd
-	 *
-	 * 1) Duplicate a little of the needed code. Requires access to
-	 *    bpf_prog_fops for validation, which is not exported for modules
-	 * 2) Insert the bpf_file object into a fd from the current task
-	 *    Stupidly complex, but I think OK, as security checks are not run
-	 *    during the existence of the handle
-	 *
-	 * Best would be to upstream 1) into kernel/bpf/syscall.c and export it
-	 * for use here. Failing that, we have to use 2, since fuse must be
-	 * compilable as a module.
-	 */
-#if 0
-	if (file->f_op != &bpf_prog_fops)
-		goto out;
-
-	bpf_prog = file->private_data;
-	if (bpf_prog->type == BPF_PROG_TYPE_FUSE)
-		bpf_prog_inc(bpf_prog);
-	else
-		bpf_prog = ERR_PTR(-EINVAL);
-
-#else
-	{
-		int task_fd = get_unused_fd_flags(file->f_flags);
-
-		if (task_fd < 0)
-			goto out;
-
-		fd_install(task_fd, file);
-
-		bpf_prog = bpf_prog_get_type_dev(task_fd, BPF_PROG_TYPE_FUSE,
-						 false);
-
-		/* Close the fd, which also closes the file */
-		__close_fd(current->files, task_fd);
-		file = NULL;
-	}
-#endif
-
-out:
-	if (file)
-		fput(file);
-	return bpf_prog;
-}
-
 int fuse_open_initialize(struct fuse_bpf_args *fa, struct fuse_open_io *foio,
 			 struct inode *inode, struct file *file, bool isdir)
 {
@@ -157,26 +103,31 @@ int fuse_open_backing(struct fuse_bpf_args *fa,
 		break;
 
 	default:
-		return -EINVAL;
+		retval = -EINVAL;
+		goto err_free;
 	}
 
 	retval = inode_permission2(fd->backing_path.mnt,
 				   get_fuse_inode(inode)->backing_inode, mask);
 	if (retval)
-		return retval;
+		goto err_free;
 
 	backing_file = dentry_open(&fd->backing_path,
 				   foi->flags,
 				   current_cred());
 
 	if (IS_ERR(backing_file)) {
-		fuse_file_free(ff);
-		file->private_data = NULL;
-		return PTR_ERR(backing_file);
+		retval = PTR_ERR(backing_file);
+		goto err_free;
 	}
 	ff->backing_file = backing_file;
 
 	return 0;
+
+err_free:
+	fuse_file_free(ff);
+	file->private_data = NULL;
+	return retval;
 }
 
 void *fuse_open_finalize(struct fuse_bpf_args *fa,
@@ -280,12 +231,13 @@ int fuse_create_open_backing(
 					 dir_fuse_dentry->backing_path.mnt,
 					 dir_fuse_dentry->backing_path.dentry,
 					 strlen(fa->in_args[1].value));
-	inode_unlock(dir_fuse_inode->backing_inode);
-
-	if (IS_ERR(backing_dentry))
+	if (IS_ERR(backing_dentry)) {
+		inode_unlock(dir_fuse_inode->backing_inode);
 		return PTR_ERR(backing_dentry);
+	}
 
 	if (d_really_is_positive(backing_dentry)) {
+		inode_unlock(dir_fuse_inode->backing_inode);
 		err = -EIO;
 		goto out;
 	}
@@ -293,6 +245,7 @@ int fuse_create_open_backing(
 	err = vfs_create2(dir_fuse_dentry->backing_path.mnt,
 			  dir_fuse_inode->backing_inode, backing_dentry,
 			  fci->mode, true);
+	inode_unlock(dir_fuse_inode->backing_inode);
 	if (err)
 		goto out;
 
@@ -659,6 +612,9 @@ void *fuse_getxattr_finalize(struct fuse_bpf_args *fa,
 {
 	struct fuse_getxattr_out *fgo;
 
+	if (fa->error_in)
+		return NULL;
+
 	if (fa->flags & FUSE_BPF_OUT_ARGVAR)
 		return ERR_PTR(fa->out_args[0].size);
 
@@ -955,7 +911,8 @@ int fuse_file_write_iter_initialize(
 		.in_args[0].size = sizeof(fwio->fwi),
 		.in_args[0].value = &fwio->fwi,
 		.in_args[1].size = fwio->fwi.size,
-		.in_args[1].value = from->kvec->iov_base,
+		.in_args[1].value = iov_iter_is_kvec(from)
+			? from->kvec->iov_base : NULL,
 		.out_numargs = 1,
 		.out_args[0].size = sizeof(fwio->fwio),
 		.out_args[0].value = &fwio->fwio,
@@ -2019,9 +1976,9 @@ void *fuse_getattr_finalize(struct fuse_bpf_args *fa,
 	u64 attr_version = fuse_get_attr_version(get_fuse_mount(inode)->fc);
 	int err = 0;
 
-	/* TODO: Ensure this doesn't happen if we had an error getting attrs in
-	 * backing.
-	 */
+	if (fa->error_in)
+		return NULL;
+
 	err = finalize_attr(inode, outarg, attr_version, stat);
 	return ERR_PTR(err);
 }
@@ -2314,10 +2271,6 @@ int fuse_readdir_initialize(struct fuse_bpf_args *fa, struct fuse_read_io *frio,
 			    bool *force_again, bool *allow_force, bool is_continued)
 {
 	struct fuse_file *ff = file->private_data;
-	u8 *page = (u8 *)__get_free_page(GFP_KERNEL);
-
-	if (!page)
-		return -ENOMEM;
 
 	*fa = (struct fuse_bpf_args) {
 		.nodeid = ff->nodeid,
@@ -2334,8 +2287,8 @@ int fuse_readdir_initialize(struct fuse_bpf_args *fa, struct fuse_read_io *frio,
 			.value = &frio->fro,
 		},
 		.out_args[1] = (struct fuse_bpf_arg) {
+			/* page allocated in fuse_readdir_backing() */
 			.size = PAGE_SIZE,
-			.value = page,
 		},
 	};
 
@@ -2381,8 +2334,11 @@ static int filldir(struct dir_context *ctx, const char *name, int namelen,
 	return 0;
 }
 
-static int parse_dirfile(char *buf, size_t nbytes, struct dir_context *ctx)
+static int parse_dirfile(char *buf, size_t nbytes, struct dir_context *ctx,
+		loff_t next_offset)
 {
+	char *buffstart = buf;
+
 	while (nbytes >= FUSE_NAME_OFFSET) {
 		struct fuse_dirent *dirent = (struct fuse_dirent *) buf;
 		size_t reclen = FUSE_DIRENT_SIZE(dirent);
@@ -2396,12 +2352,18 @@ static int parse_dirfile(char *buf, size_t nbytes, struct dir_context *ctx)
 
 		ctx->pos = dirent->off;
 		if (!dir_emit(ctx, dirent->name, dirent->namelen, dirent->ino,
-				dirent->type))
-			break;
+				dirent->type)) {
+			// If we can't make any progress, user buffer is too small
+			if (buf == buffstart)
+				return -EINVAL;
+			else
+				return 0;
+		}
 
 		buf += reclen;
 		nbytes -= reclen;
 	}
+	ctx->pos = next_offset;
 
 	return 0;
 }
@@ -2417,14 +2379,15 @@ int fuse_readdir_backing(struct fuse_bpf_args *fa,
 	struct extfuse_ctx ec;
 	int err;
 
+	fa->out_args[1].value = (void *)__get_free_page(GFP_KERNEL);
+	if (!fa->out_args[1].value)
+		return -ENOMEM;
+
 	ec = (struct extfuse_ctx) {
 		.ctx.actor = filldir,
 		.ctx.pos = ctx->pos,
 		.addr = fa->out_args[1].value,
 	};
-
-	if (!ec.addr)
-		return -ENOMEM;
 
 	if (!is_continued)
 		backing_dir->f_pos = file->f_pos;
@@ -2448,13 +2411,17 @@ void *fuse_readdir_finalize(struct fuse_bpf_args *fa,
 	struct file *backing_dir = ff->backing_file;
 	int err = 0;
 
-	err = parse_dirfile(fa->out_args[1].value, fa->out_args[1].size, ctx);
+	if (fa->error_in) {
+		free_page((unsigned long) fa->out_args[1].value);
+		return NULL;
+	}
+
+	err = parse_dirfile(fa->out_args[1].value, fa->out_args[1].size, ctx, fro->offset);
 	*force_again = !!fro->again;
 	if (*force_again && !*allow_force)
 		err = -EINVAL;
 
-	ctx->pos = fro->offset;
-	backing_dir->f_pos = fro->offset;
+	backing_dir->f_pos = ctx->pos;
 
 	free_page((unsigned long) fa->out_args[1].value);
 	return ERR_PTR(err);
@@ -2529,7 +2496,7 @@ void __exit fuse_bpf_cleanup(void)
 	kmem_cache_destroy(fuse_bpf_aio_request_cachep);
 }
 
-ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf_args)
+static ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf_args)
 {
 	int i;
 	ssize_t res;
@@ -2577,5 +2544,25 @@ ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf
 			.size = args.out_args[i].size,
 			.value = args.out_args[i].value,
 		};
+	return res;
+}
+
+/* Let the daemon filter a request */
+ssize_t fuse_bpf_user_filter(struct inode *inode, struct fuse_bpf_args *fa)
+{
+	ssize_t res;
+	bool locked;
+
+	/* Cannot wait for the daemon in an RCU path walk, retry without RCU */
+	if ((fa->opcode & FUSE_OPCODE_FILTER) == FUSE_ACCESS) {
+		const struct fuse_access_in *fai = fa->in_args[0].value;
+
+		if (fai->mask & MAY_NOT_BLOCK)
+			return -ECHILD;
+	}
+
+	locked = fuse_lock_inode(inode);
+	res = fuse_bpf_simple_request(get_fuse_mount(inode), fa);
+	fuse_unlock_inode(inode, locked);
 	return res;
 }

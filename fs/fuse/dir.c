@@ -390,8 +390,11 @@ static void fuse_dentry_canonical_path(const struct path *path,
 						   fuse_canonical_path_backing,
 						   fuse_canonical_path_finalize, path,
 						   canonical_path);
-	if (fer.ret)
+	if (fer.ret) {
+		if (IS_ERR(fer.result))
+			goto default_path;
 		return;
+	}
 #endif
 
 	path_name = (char *)get_zeroed_page(GFP_KERNEL);
@@ -1116,6 +1119,16 @@ static int fuse_rename2(struct inode *olddir, struct dentry *oldent,
 	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 
+#ifdef CONFIG_FUSE_BPF
+	/*
+	 * The daemon does not know directories below a backing directory, so
+	 * it cannot move anything there.  Moving out gives -EXDEV as well.
+	 */
+	if (!get_fuse_inode(olddir)->backing_inode &&
+	    get_fuse_inode(newdir)->backing_inode)
+		return -EXDEV;
+#endif
+
 	if (flags) {
 #ifdef CONFIG_FUSE_BPF
 		struct fuse_err_ret fer;
@@ -1603,7 +1616,7 @@ static const char *fuse_get_link(struct dentry *dentry, struct inode *inode,
 	int err;
 
 	err = -EIO;
-	if (is_bad_inode(inode))
+	if (fuse_is_bad(inode))
 		goto out_err;
 
 #ifdef CONFIG_FUSE_BPF
@@ -1665,7 +1678,7 @@ static int fuse_dir_fsync(struct file *file, loff_t start, loff_t end,
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	int err;
 
-	if (is_bad_inode(inode))
+	if (fuse_is_bad(inode))
 		return -EIO;
 
 #ifdef CONFIG_FUSE_BPF

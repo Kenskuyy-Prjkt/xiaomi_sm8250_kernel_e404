@@ -260,8 +260,18 @@ int fuse_open_common(struct inode *inode, struct file *file, bool isdir)
 				       fuse_open_backing,
 				       fuse_open_finalize,
 				       inode, file, isdir);
-		if (fer.ret)
+		if (fer.ret) {
+			struct fuse_file *ff = file->private_data;
+
+			/* ->release() is not called after a failed open */
+			if (IS_ERR(fer.result) && ff) {
+				if (ff->backing_file)
+					fput(ff->backing_file);
+				fuse_file_free(ff);
+				file->private_data = NULL;
+			}
 			return PTR_ERR(fer.result);
+		}
 	}
 #endif
 
@@ -1714,7 +1724,7 @@ static ssize_t fuse_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
 
-	if (is_bad_inode(inode))
+	if (fuse_is_bad(inode))
 		return -EIO;
 
 	if (FUSE_IS_DAX(inode))
@@ -1748,7 +1758,7 @@ static ssize_t fuse_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
 
-	if (is_bad_inode(inode))
+	if (fuse_is_bad(inode))
 		return -EIO;
 
 	if (FUSE_IS_DAX(inode))

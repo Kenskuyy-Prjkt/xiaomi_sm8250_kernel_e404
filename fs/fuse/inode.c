@@ -137,7 +137,7 @@ static void fuse_evict_inode(struct inode *inode)
 			fi->forget = NULL;
 		}
 	}
-	if (S_ISREG(inode->i_mode) && !is_bad_inode(inode)) {
+	if (S_ISREG(inode->i_mode) && !fuse_is_bad(inode)) {
 		WARN_ON(!list_empty(&fi->write_files));
 		WARN_ON(!list_empty(&fi->queued_writes));
 	}
@@ -756,7 +756,8 @@ static int parse_fuse_opt(char *opt, struct fuse_fs_context *ctx,
 			if (ctx->root_dir || fuse_match_uint(&args[0], &uv))
 				return -EINVAL;
 			ctx->root_dir = fget(uv);
-			if (!ctx->root_dir) {
+			if (!ctx->root_dir ||
+			    !S_ISDIR(file_inode(ctx->root_dir)->i_mode)) {
 				pr_err("Unable to open root directory\n");
 				return -EINVAL;
 			}
@@ -871,6 +872,8 @@ void fuse_conn_init(struct fuse_conn *fc, struct fuse_mount *fm,
 	fc->pid_ns = get_pid_ns(task_active_pid_ns(current));
 	fc->user_ns = get_user_ns(user_ns);
 	fc->max_pages = FUSE_DEFAULT_MAX_PAGES_PER_REQ;
+	/* FUSE-BPF can get to the write path before (or without) INIT */
+	fc->max_write = 4096;
 	fc->max_pages_limit = FUSE_MAX_MAX_PAGES;
 
 	INIT_LIST_HEAD(&fc->mounts);
@@ -1626,6 +1629,9 @@ static int fuse_fill_super(struct super_block *sb, void *data, int silent)
 	if (!ctx->no_daemon)
 		fput(file);
 	fuse_send_init(get_fuse_mount_super(sb));
+	/* Nobody will ever read requests, so do not let forced ones wait */
+	if (ctx->no_daemon)
+		fc->iq.connected = 0;
 	fuse_free_opts(ctx);
 	return 0;
 
