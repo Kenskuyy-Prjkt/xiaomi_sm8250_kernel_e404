@@ -32,18 +32,6 @@
 #include <linux/time.h>
 #include <net/tcp.h>
 
-/* v4.19 has no tcp_snd_cwnd() accessors */
-static inline u32 tcp_snd_cwnd(const struct tcp_sock *tp)
-{
-	return tp->snd_cwnd;
-}
-
-static inline void tcp_snd_cwnd_set(struct tcp_sock *tp, u32 val)
-{
-	WARN_ON_ONCE((int)val <= 0);
-	tp->snd_cwnd = val;
-}
-
 /* Scale factor beta calculation (max_cwnd = snd_cwnd * beta) */
 #define BICTCP_BETA_SCALE 1024
 
