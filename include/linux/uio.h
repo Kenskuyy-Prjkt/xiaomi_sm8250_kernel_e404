@@ -202,6 +202,11 @@ static inline size_t iov_iter_count(const struct iov_iter *i)
 	return i->count;
 }
 
+static inline bool iov_iter_is_kvec(const struct iov_iter *i)
+{
+	return i->type & ITER_KVEC;
+}
+
 static inline bool iter_is_iovec(const struct iov_iter *i)
 {
 	return !(i->type & (ITER_BVEC | ITER_KVEC | ITER_PIPE));
