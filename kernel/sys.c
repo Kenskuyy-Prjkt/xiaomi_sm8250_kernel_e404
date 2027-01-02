@@ -1280,6 +1280,20 @@ static bool use_android_bpf_release(void)
 	return false;
 }
 
+/* com.android.settings shows uname() as the kernel version of the device. */
+static bool is_android_settings(void)
+{
+	char leader_comm[TASK_COMM_LEN];
+
+	/* AID_SYSTEM of any Android user */
+	if (from_kuid_munged(&init_user_ns, current_uid()) % 100000 != 1000)
+		return false;
+
+	/* Zygote keeps the last 15 characters of the process name. */
+	get_task_comm(leader_comm, current->group_leader);
+	return !strcmp(leader_comm, "ndroid.settings");
+}
+
 SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 {
 	struct new_utsname tmp;
@@ -1289,7 +1303,7 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 	up_read(&uts_sem);
 
 	/* QPR2 selects the plain BPF objects through 6.6.117. */
-	if (use_android_bpf_release())
+	if (use_android_bpf_release() || is_android_settings())
 		strscpy_pad(tmp.release, ANDROID_BPF_RELEASE, sizeof(tmp.release));
 	else if (__kuid_val(current_uid()) >= 1000 ||
 		 !strcmp(current->comm, "main"))
