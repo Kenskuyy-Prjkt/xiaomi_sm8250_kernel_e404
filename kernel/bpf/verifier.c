@@ -14007,6 +14007,8 @@ static int check_attach_btf_id(struct bpf_verifier_env *env)
 	}
 }
 
+static bool btf_vmlinux_malformed;	/* protected by bpf_verifier_lock */
+
 struct btf *bpf_get_btf_vmlinux(void)
 {
 	/* Pairs with the smp_store_release() on the parse path below. */
@@ -14015,8 +14017,20 @@ struct btf *bpf_get_btf_vmlinux(void)
 	if (!btf && IS_ENABLED(CONFIG_DEBUG_INFO_BTF)) {
 		mutex_lock(&bpf_verifier_lock);
 		btf = btf_vmlinux;
-		if (!btf) {
+		if (!btf && !btf_vmlinux_malformed) {
 			btf = btf_parse_vmlinux();
+			if (IS_ERR(btf)) {
+				/*
+				 * Either gcc or pahole or kernel are broken.
+				 * Go on as if there was no BTF: only few
+				 * programs need it, and Android does not boot
+				 * without the others.
+				 */
+				pr_err("bpf: in-kernel BTF is malformed: %ld\n",
+				       PTR_ERR(btf));
+				btf_vmlinux_malformed = PTR_ERR(btf) != -ENOMEM;
+				btf = NULL;
+			}
 			/*
 			 * Order the parsed BTF contents and the globals the
 			 * parse populated (e.g. bpf_ctx_convert.t) before
@@ -14082,13 +14096,6 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr,
 			ret = -EINVAL;
 			goto err_unlock;
 		}
-	}
-
-	if (IS_ERR(btf_vmlinux)) {
-		/* Either gcc or pahole or kernel are broken. */
-		verbose(env, "in-kernel BTF is malformed\n");
-		ret = PTR_ERR(btf_vmlinux);
-		goto skip_full_check;
 	}
 
 	ret = check_attach_btf_id(env);
