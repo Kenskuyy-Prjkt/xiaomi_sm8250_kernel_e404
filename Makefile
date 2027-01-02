@@ -404,7 +404,7 @@ OBJSIZE		= $(CROSS_COMPILE)size
 STRIP		= $(CROSS_COMPILE)strip
 endif
 PAHOLE		= pahole
-RESOLVE_BTFIDS	= $(objtree)/tools/bpf/resolve_btfids/resolve_btfids
+RESOLVE_BTFIDS	= $(objtree)/scripts/resolve_btfids
 LEX		= flex
 YACC		= bison
 AWK		= awk
@@ -817,9 +817,17 @@ KBUILD_CFLAGS += $(call cc-disable-warning, unused-but-set-variable)
 KBUILD_CFLAGS += $(call cc-disable-warning, default-const-init-unsafe)
 
 ifdef CONFIG_LTO_CLANG
-KBUILD_LDFLAGS += -O3 --lto-O3 --plugin-opt=O3 --strip-debug
+KBUILD_LDFLAGS += -O3 --lto-O3 --plugin-opt=O3
 else
-KBUILD_LDFLAGS += -O3 --strip-debug
+KBUILD_LDFLAGS += -O3
+endif
+
+# link-vmlinux.sh needs the debug info of vmlinux.o to generate BTF and strips
+# it from everything that is linked later
+ifndef CONFIG_DEBUG_INFO_BTF
+KBUILD_LDFLAGS += --strip-debug
+else
+LDFLAGS_MODULE += --strip-debug
 endif
 
 KBUILD_CFLAGS += $(call cc-disable-warning, unused-const-variable)
@@ -867,6 +875,12 @@ endif
 
 ifdef CONFIG_DEBUG_INFO_DWARF4
 DEBUG_CFLAGS	+= $(call cc-option, -gdwarf-4,)
+endif
+
+ifdef CONFIG_DEBUG_INFO_BTF
+# BTF only needs the types.  Clang crashes when it tracks assignments to
+# variables in functions that -hot-cold-split has split.
+DEBUG_CFLAGS	+= $(call cc-option, -Xclang -fexperimental-assignment-tracking=disabled)
 endif
 
 ifdef CONFIG_DEBUG_INFO_REDUCED
@@ -1151,16 +1165,6 @@ ifdef CONFIG_STACK_VALIDATION
   endif
 endif
 
-ifdef CONFIG_BPF
-ifdef CONFIG_DEBUG_INFO_BTF
-  ifeq ($(has_libelf),1)
-    resolve_btfids_target := tools/bpf/resolve_btfids FORCE
-  else
-    ERROR_RESOLVE_BTFIDS := 1
-  endif
-endif # CONFIG_DEBUG_INFO_BTF
-endif # CONFIG_BPF
-
 PHONY += prepare0
 
 ifeq ($(KBUILD_EXTMOD),)
@@ -1308,7 +1312,7 @@ prepare0: archprepare gcc-plugins
 	$(Q)$(MAKE) $(build)=.
 
 # All the preparing..
-prepare: prepare0 prepare-objtool prepare-resolve_btfids
+prepare: prepare0 prepare-objtool
 
 # Support for using generic headers in asm-generic
 PHONY += asm-generic uapi-asm-generic
@@ -1319,7 +1323,7 @@ uapi-asm-generic:
 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.asm-generic \
 	            src=uapi/asm obj=arch/$(SRCARCH)/include/generated/uapi/asm
 
-PHONY += prepare-objtool prepare-resolve_btfids
+PHONY += prepare-objtool
 prepare-objtool: $(objtool_target)
 ifeq ($(SKIP_STACK_VALIDATION),1)
 ifdef CONFIG_UNWINDER_ORC
@@ -1334,12 +1338,6 @@ ifdef cfi-flags
   ifeq ($(call cc-option, $(cfi-flags)),)
 	@echo Cannot use CONFIG_CFI: $(cfi-flags) not supported by compiler >&2 && exit 1
   endif
-endif
-
-prepare-resolve_btfids: $(resolve_btfids_target)
-ifeq ($(ERROR_RESOLVE_BTFIDS),1)
-	@echo "error: Cannot resolve BTF IDs for CONFIG_DEBUG_INFO_BTF, please install libelf-dev, libelf-devel or elfutils-libelf-devel" >&2
-	@false
 endif
 
 # Generate some files
