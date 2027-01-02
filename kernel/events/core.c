@@ -5232,7 +5232,8 @@ static int perf_copy_attr(struct perf_event_attr __user *uattr,
 			  struct perf_event_attr *attr);
 
 static int __perf_event_set_bpf_prog(struct perf_event *event,
-				     struct bpf_prog *prog);
+				     struct bpf_prog *prog,
+				     u64 bpf_cookie);
 
 static long _perf_ioctl(struct perf_event *event, unsigned int cmd, unsigned long arg)
 {
@@ -5295,7 +5296,7 @@ static long _perf_ioctl(struct perf_event *event, unsigned int cmd, unsigned lon
 		if (IS_ERR(prog))
 			return PTR_ERR(prog);
 
-		err = __perf_event_set_bpf_prog(event, prog);
+		err = __perf_event_set_bpf_prog(event, prog, 0);
 		if (err) {
 			bpf_prog_put(prog);
 			return err;
@@ -8888,7 +8889,8 @@ static void bpf_overflow_handler(struct perf_event *event,
 	if (unlikely(__this_cpu_inc_return(bpf_prog_active) != 1))
 		goto out;
 	rcu_read_lock();
-	prog = READ_ONCE(event->prog);
+	/* Pair with publication of the cookie in perf_event_set_bpf_handler(). */
+	prog = smp_load_acquire(&event->prog);
 	if (prog) {
 		perf_prepare_sample(data, event, regs);
 		ret = bpf_prog_run(prog, &ctx);
@@ -8903,7 +8905,9 @@ out:
 	event->orig_overflow_handler(event, data, regs);
 }
 
-static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog *prog)
+static int perf_event_set_bpf_handler(struct perf_event *event,
+				      struct bpf_prog *prog,
+				      u64 bpf_cookie)
 {
 	if (event->overflow_handler_context)
 		/* hw breakpoint or kernel counter */
@@ -8932,8 +8936,10 @@ static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog 
 		return -EPROTO;
 	}
 
-	WRITE_ONCE(event->prog, prog);
+	container_of(event, struct perf_event_allocation, event)->bpf_cookie = bpf_cookie;
 	event->orig_overflow_handler = READ_ONCE(event->overflow_handler);
+	/* An overflow callback must see the cookie belonging to this program. */
+	smp_store_release(&event->prog, prog);
 	WRITE_ONCE(event->overflow_handler, bpf_overflow_handler);
 	return 0;
 }
@@ -8950,7 +8956,9 @@ static void perf_event_free_bpf_handler(struct perf_event *event)
 	bpf_prog_put(prog);
 }
 #else
-static int perf_event_set_bpf_handler(struct perf_event *event, struct bpf_prog *prog)
+static int perf_event_set_bpf_handler(struct perf_event *event,
+				      struct bpf_prog *prog,
+				      u64 bpf_cookie)
 {
 	return -EOPNOTSUPP;
 }
@@ -8979,7 +8987,8 @@ static inline bool perf_event_is_tracing(struct perf_event *event)
 }
 
 static int __perf_event_set_bpf_prog(struct perf_event *event,
-				     struct bpf_prog *prog)
+				     struct bpf_prog *prog,
+				     u64 bpf_cookie)
 {
 	bool is_kprobe, is_tracepoint, is_syscall_tp;
 
@@ -8987,7 +8996,7 @@ static int __perf_event_set_bpf_prog(struct perf_event *event,
 		int ret;
 
 		mutex_lock(&event->child_mutex);
-		ret = perf_event_set_bpf_handler(event, prog);
+		ret = perf_event_set_bpf_handler(event, prog, bpf_cookie);
 		mutex_unlock(&event->child_mutex);
 		return ret;
 	}
@@ -9016,16 +9025,17 @@ static int __perf_event_set_bpf_prog(struct perf_event *event,
 			return -EACCES;
 	}
 
-	return perf_event_attach_bpf_prog(event, prog);
+	return perf_event_attach_bpf_prog(event, prog, bpf_cookie);
 }
 
-int perf_event_set_bpf_prog(struct perf_event *event, struct bpf_prog *prog)
+int perf_event_set_bpf_prog(struct perf_event *event, struct bpf_prog *prog,
+			    u64 bpf_cookie)
 {
 	struct perf_event_context *ctx;
 	int ret;
 
 	ctx = perf_event_ctx_lock(event);
-	ret = __perf_event_set_bpf_prog(event, prog);
+	ret = __perf_event_set_bpf_prog(event, prog, bpf_cookie);
 	perf_event_ctx_unlock(event, ctx);
 
 	return ret;
@@ -9051,12 +9061,14 @@ static void perf_event_free_filter(struct perf_event *event)
 }
 
 static int __perf_event_set_bpf_prog(struct perf_event *event,
-				     struct bpf_prog *prog)
+				     struct bpf_prog *prog,
+				     u64 bpf_cookie)
 {
 	return -ENOENT;
 }
 
-int perf_event_set_bpf_prog(struct perf_event *event, struct bpf_prog *prog)
+int perf_event_set_bpf_prog(struct perf_event *event, struct bpf_prog *prog,
+			    u64 bpf_cookie)
 {
 	return -ENOENT;
 }
@@ -9070,6 +9082,11 @@ void perf_event_free_bpf_prog(struct perf_event *event)
 {
 	mutex_lock(&event->child_mutex);
 	__perf_event_free_bpf_prog(event);
+#ifdef CONFIG_EVENT_TRACING
+	/* Old overflow callbacks must finish before the cookie is reused. */
+	if (!perf_event_is_tracing(event))
+		synchronize_rcu();
+#endif
 	mutex_unlock(&event->child_mutex);
 }
 
@@ -10451,6 +10468,7 @@ perf_event_alloc(struct perf_event_attr *attr, int cpu,
 		 void *context, int cgroup_fd)
 {
 	struct pmu *pmu;
+	struct perf_event_allocation *alloc;
 	struct perf_event *event;
 	struct hw_perf_event *hwc;
 	long err = -EINVAL;
@@ -10460,9 +10478,10 @@ perf_event_alloc(struct perf_event_attr *attr, int cpu,
 			return ERR_PTR(-EINVAL);
 	}
 
-	event = kzalloc(sizeof(*event), GFP_KERNEL);
-	if (!event)
+	alloc = kzalloc(sizeof(*alloc), GFP_KERNEL);
+	if (!alloc)
 		return ERR_PTR(-ENOMEM);
+	event = &alloc->event;
 
 	/*
 	 * Single events are their own group leaders, with an
@@ -10530,6 +10549,7 @@ perf_event_alloc(struct perf_event_attr *attr, int cpu,
 		context = parent_event->overflow_handler_context;
 #if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_EVENT_TRACING)
 		if (overflow_handler == bpf_overflow_handler) {
+			struct perf_event_allocation *parent;
 			struct bpf_prog *prog = bpf_prog_inc(parent_event->prog);
 
 			if (IS_ERR(prog)) {
@@ -10537,7 +10557,9 @@ perf_event_alloc(struct perf_event_attr *attr, int cpu,
 				err = PTR_ERR(prog);
 				goto err_ns;
 			}
+			parent = container_of(parent_event, struct perf_event_allocation, event);
 			event->prog = prog;
+			alloc->bpf_cookie = parent->bpf_cookie;
 			event->orig_overflow_handler =
 				parent_event->orig_overflow_handler;
 		}

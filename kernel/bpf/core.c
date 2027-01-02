@@ -86,10 +86,12 @@ void *bpf_internal_load_pointer_neg_helper(const struct sk_buff *skb, int k, uns
 	return NULL;
 }
 
-struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
+struct bpf_prog *__bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags,
+				  bool iter)
 {
 	gfp_t gfp_flags = bpf_memcg_flags(GFP_KERNEL | __GFP_ZERO | gfp_extra_flags);
-	struct bpf_prog_aux *aux;
+	size_t aux_size = sizeof(struct bpf_prog_runtime);
+	struct bpf_prog_runtime *runtime;
 	struct bpf_prog *fp;
 
 	size = round_up(size, PAGE_SIZE);
@@ -97,14 +99,26 @@ struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
 	if (fp == NULL)
 		return NULL;
 
-	aux = kzalloc(sizeof(*aux), bpf_memcg_flags(GFP_KERNEL | gfp_extra_flags));
-	if (aux == NULL) {
+#ifdef CONFIG_BPF_SYSCALL
+	if (iter)
+		aux_size = sizeof(struct bpf_iter_prog_aux);
+#endif
+	runtime = kzalloc(aux_size, gfp_flags);
+	if (!runtime) {
+		vfree(fp);
+		return NULL;
+	}
+
+	runtime->active = alloc_percpu_gfp(int, gfp_flags);
+	if (!runtime->active) {
+		kfree(runtime);
 		vfree(fp);
 		return NULL;
 	}
 
 	fp->pages = size / PAGE_SIZE;
-	fp->aux = aux;
+	atomic64_set(&runtime->misses, 0);
+	fp->aux = &runtime->aux;
 	fp->aux->prog = fp;
 	fp->jit_requested = ebpf_jit_enabled();
 #ifdef CONFIG_BPF_JIT
@@ -114,6 +128,11 @@ struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
 	INIT_LIST_HEAD_RCU(&fp->aux->ksym_lnode);
 
 	return fp;
+}
+
+struct bpf_prog *bpf_prog_alloc(unsigned int size, gfp_t gfp_extra_flags)
+{
+	return __bpf_prog_alloc(size, gfp_extra_flags, false);
 }
 EXPORT_SYMBOL_GPL(bpf_prog_alloc);
 
@@ -138,6 +157,8 @@ void bpf_prog_jit_attempt_done(struct bpf_prog *prog)
 		kvfree(prog->aux->jited_linfo);
 		prog->aux->jited_linfo = NULL;
 	}
+	kfree(bpf_prog_runtime(prog->aux)->kfunc_tab);
+	bpf_prog_runtime(prog->aux)->kfunc_tab = NULL;
 }
 
 /* The jit engine is responsible to provide an array
@@ -236,6 +257,8 @@ struct bpf_prog *bpf_prog_realloc(struct bpf_prog *fp_old, unsigned int size,
 
 void __bpf_prog_free(struct bpf_prog *fp)
 {
+	if (fp->aux)
+		free_percpu(bpf_prog_runtime(fp->aux)->active);
 	kfree(fp->aux);
 	vfree(fp);
 }
@@ -1745,24 +1768,40 @@ static unsigned int __bpf_prog_ret0_warn(const void *ctx,
 }
 #endif
 
+DEFINE_SPINLOCK(bpf_prog_array_owner_lock);
+
 bool bpf_prog_array_compatible(struct bpf_array *array,
 			       const struct bpf_prog *fp)
 {
+	struct bpf_prog_array_owner *owner;
+	u32 entries;
+	bool ret;
+
 	if (fp->kprobe_override)
 		return false;
 
+	entries = array->map.unpriv_array ? array->index_mask + 1 :
+		  array->map.max_entries;
+	owner = (void *)(array->value + (u64)entries * array->elem_size);
+
+	spin_lock(&bpf_prog_array_owner_lock);
 	if (!array->owner_prog_type) {
 		/* There's no owner yet where we could check for
 		 * compatibility.
 		 */
 		array->owner_prog_type = fp->type;
 		array->owner_jited = fp->jited;
-
-		return true;
+		array->owner_attach_type = fp->expected_attach_type;
+		owner->attach_func_proto = fp->aux->attach_func_proto;
+		ret = true;
+	} else {
+		ret = array->owner_prog_type == fp->type &&
+		      array->owner_jited == fp->jited &&
+		      array->owner_attach_type == fp->expected_attach_type &&
+		      owner->attach_func_proto == fp->aux->attach_func_proto;
 	}
-
-	return array->owner_prog_type == fp->type &&
-	       array->owner_jited == fp->jited;
+	spin_unlock(&bpf_prog_array_owner_lock);
+	return ret;
 }
 
 static int bpf_check_tail_call(const struct bpf_prog *fp)
@@ -1809,8 +1848,14 @@ struct bpf_prog *bpf_prog_select_runtime(struct bpf_prog *fp, int *err)
 	/* In case of BPF to BPF calls, verifier did all the prep
 	 * work with regards to JITing, etc.
 	 */
+	bool jit_needed = false;
+
 	if (fp->bpf_func)
 		goto finalize;
+
+	if (IS_ENABLED(CONFIG_BPF_JIT_ALWAYS_ON) ||
+	    bpf_prog_runtime(fp->aux)->kfunc_tab)
+		jit_needed = true;
 
 	bpf_prog_select_func(fp);
 
@@ -1827,12 +1872,10 @@ struct bpf_prog *bpf_prog_select_runtime(struct bpf_prog *fp, int *err)
 
 		fp = bpf_int_jit_compile(fp);
 		bpf_prog_jit_attempt_done(fp);
-#ifdef CONFIG_BPF_JIT_ALWAYS_ON
-		if (!fp->jited) {
+		if (!fp->jited && jit_needed) {
 			*err = -ENOTSUPP;
 			return fp;
 		}
-#endif
 	} else {
 		*err = bpf_prog_offload_compile(fp);
 		if (*err)
@@ -1993,13 +2036,13 @@ void bpf_prog_array_delete_safe(struct bpf_prog_array __rcu *array,
 int bpf_prog_array_copy(struct bpf_prog_array __rcu *old_array,
 			struct bpf_prog *exclude_prog,
 			struct bpf_prog *include_prog,
+			u64 bpf_cookie,
 			struct bpf_prog_array **new_array)
 {
 	int new_prog_cnt, carry_prog_cnt = 0;
-	struct bpf_prog_array_item *existing;
+	struct bpf_prog_array_item *existing, *new;
 	struct bpf_prog_array *array;
 	bool found_exclude = false;
-	int new_prog_idx = 0;
 
 	/* Figure out how many existing progs we need to carry over to
 	 * the new array.
@@ -2036,20 +2079,27 @@ int bpf_prog_array_copy(struct bpf_prog_array __rcu *old_array,
 	array = bpf_prog_array_alloc(new_prog_cnt + 1, GFP_KERNEL);
 	if (!array)
 		return -ENOMEM;
+	new = array->items;
 
 	/* Fill in the new prog array */
 	if (carry_prog_cnt) {
 		existing = old_array->items;
-		for (; existing->prog; existing++)
-			if (existing->prog != exclude_prog &&
-			    existing->prog != &dummy_bpf_prog.prog) {
-				array->items[new_prog_idx++].prog =
-					existing->prog;
-			}
+		for (; existing->prog; existing++) {
+			if (existing->prog == exclude_prog ||
+			    existing->prog == &dummy_bpf_prog.prog)
+				continue;
+
+			new->prog = existing->prog;
+			new->bpf_cookie = existing->bpf_cookie;
+			new++;
+		}
 	}
-	if (include_prog)
-		array->items[new_prog_idx++].prog = include_prog;
-	array->items[new_prog_idx].prog = NULL;
+	if (include_prog) {
+		new->prog = include_prog;
+		new->bpf_cookie = bpf_cookie;
+		new++;
+	}
+	new->prog = NULL;
 	*new_array = array;
 	return 0;
 }
@@ -2251,6 +2301,11 @@ bool __weak bpf_helper_changes_pkt_data(void *func)
  * them using insn_is_zext.
  */
 bool __weak bpf_jit_needs_zext(void)
+{
+	return false;
+}
+
+bool __weak bpf_jit_supports_kfunc_call(void)
 {
 	return false;
 }
